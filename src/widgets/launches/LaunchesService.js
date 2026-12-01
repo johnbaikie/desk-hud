@@ -103,6 +103,7 @@ class LaunchesService extends Service {
     this._nextAt = {}   // list -> time of the next request
     this._requests = [] // times of requests in the last hour
     this._orbits = null // {stations, launches, fetched}
+    this._fetchedAt = {} // list -> time of its last good fetch (saved)
     this._home = null
     this._timer = null
   }
@@ -122,6 +123,12 @@ class LaunchesService extends Service {
         const valid = (list) => Array.isArray(list) ? list.filter(l => l && l.id && Number.isFinite(l.net)) : []
         this._upcoming = valid(saved.upcoming)
         this._recent = valid(saved.recent)
+        // don't spend requests after a restart on lists that are still fresh
+        // (deploys restart the app, and the hourly limit is shared by everything on this connection)
+        const at = saved.fetchedAt || {}
+        if(Number.isFinite(at.upcoming) && this._upcoming.length) this._nextAt.upcoming = at.upcoming + UPCOMING_EVERY
+        if(Number.isFinite(at.recent) && this._recent.length) this._nextAt.recent = at.recent + RECENT_EVERY
+        this._fetchedAt = { ...at }
         if(saved.orbits && Array.isArray(saved.orbits.stations) && Array.isArray(saved.orbits.launches)) {
           this._orbits = saved.orbits
           // don't ask CelesTrak again after a restart if its data is still fresh
@@ -257,6 +264,7 @@ class LaunchesService extends Service {
         if(name === 'upcoming') this._upcoming = list.sort((a, b) => a.net - b.net)
         else this._recent = list.sort((a, b) => b.net - a.net)
         delete this._errors[name]
+        this._fetchedAt[name] = now
         this._nextAt[name] = now + (name === 'upcoming' ? (near ? UPCOMING_NEAR : UPCOMING_EVERY) : RECENT_EVERY)
         changed = true
       } catch(err) {
@@ -283,7 +291,7 @@ class LaunchesService extends Service {
     if(near && !this._errors.upcoming && this._nextAt.upcoming - now > UPCOMING_NEAR) this._nextAt.upcoming = now + UPCOMING_NEAR
     if(changed) {
       try {
-        await storage.setItem('launches.lists', { upcoming: this._upcoming, recent: this._recent, orbits: this._orbits })
+        await storage.setItem('launches.lists', { upcoming: this._upcoming, recent: this._recent, orbits: this._orbits, fetchedAt: this._fetchedAt })
       } catch(err) {
         this.logger.error('Saving launches:', err.message || err)
       }
