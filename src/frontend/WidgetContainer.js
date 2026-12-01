@@ -161,7 +161,9 @@ export default class WidgetContainer extends PIXI.Container {
     widget.on('wake', () => { if(this._sleep) this.wakeUp() })
     // a date tapped on the Date & Time widget opens it in the calendar
     widget.on('openDate', (time) => {
-      const calendar = this._widgets['calendar']
+      // by widget id: _widgets is keyed by message id, and without the Google
+      // feature the calendar takes only 'outlook' messages
+      const calendar = this._widgetList.find(w => w.id === 'calendar')
       if(!calendar || !calendar.showDate) return
       calendar.showDate(time)
       // activating the front widget would swap it away
