@@ -41,9 +41,9 @@ The configuration for Desk-HUD is stored in a JSON file.
 - **outlook**: A work calendar, shown on the WORK tab of the Calendar widget (Google Calendar is the PERSONAL tab when the Google features are on).
   - `icsUrl` (string): The ICS link from Outlook's "Publish a calendar" setting (Settings → Calendar → Shared calendars). A `webcal://` link works too. Anyone with the link can read the calendar, so keep it out of git. The calendar is reloaded every 5 minutes, but Outlook itself may only refresh a published calendar every few hours.
 
-- **stockdata** - allows you to configure the [StockData](http://www.stockdata.org) service integration for Desk-HUD. StockData provides financial market data and analytics.
-  - `apiKey` (string): The API key for accessing the StockData service.
-  - `symbol` (string or array): The ticker to show, or several (`["ORCL", "IBM"]` or `"ORCL,IBM"`). With several, the widget switches between them every 20 minutes. Each extra symbol costs about 4 requests a day; the free plan allows about 100.
+- **stockdata** - the Stocks widget. Prices and 6-month history come from Yahoo Finance's chart endpoint (unofficial, no key), refreshed every 20 minutes with one request per symbol. [StockData](http://www.stockdata.org) is the fallback for a symbol Yahoo can't answer.
+  - `symbol` (string or array): The ticker to show, or several (`["ORCL", "IBM"]` or `"ORCL,IBM"`). With several, the widget switches between them every 20 minutes.
+  - `apiKey` (string, optional): A StockData API key for the fallback. Without it a symbol Yahoo can't answer keeps its last price. The free plan allows about 100 requests a day; a fallback quote costs one request every 20 minutes and its history one per symbol every 6 hours.
 
 - **sports** (optional): favourite teams for the Sports widget, from ESPN's public scores API (no key).
   - `teams` (object): a list of team abbreviations for each of `nfl`, `mlb`, `nhl`, `mls` and `nwsl`, e.g. `{"nfl": ["KC"], "nhl": ["DAL"], "mls": ["SKC"], "nwsl": []}`. Use ESPN's abbreviations (the ones on espn.com scoreboards, such as `KC`, `DAL`, `SKC`, `NYY`); ESPN team ids work too. A league with an empty list gets no button. With several teams in a league, swipe up or down to switch.
@@ -83,7 +83,7 @@ Detailed process of obtaining `credentials.json` is described here [here](https:
 **Refreshing the access token**
 If your access token has expired, you need to remove `clientSecret` and `clientToken` from `desk-hud-config.json` and rerun `node ./google_auth.js` script.
 
-### StockData
+### StockData (optional fallback)
 
 - Visit the StockData website: Go to the StockData website at http://www.stockdata.org.
 - Click "Sign In"

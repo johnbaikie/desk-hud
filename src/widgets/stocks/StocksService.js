@@ -2,10 +2,16 @@ const Service = require("../../backend/services/Service");
 const fetch = require('node-fetch');
 const storage = require('node-persist');
 
-// StockData's free plan allows ~100 requests a day. Quotes for all symbols
-// take one request; daily history takes one request per symbol.
+// Prices come from Yahoo Finance's chart endpoint (unofficial, no key): one
+// request per symbol gives the quote and six months of daily closes. A symbol
+// Yahoo can't answer falls back to StockData (stockdata.apiKey, optional),
+// whose free plan allows ~100 requests a day: quotes for all symbols take one
+// request; daily history takes one request per symbol.
 const QUOTES_INTERVAL = 20*60*1000
 const DAILY_INTERVAL = 6*60*60*1000
+const YAHOO = 'https://query1.finance.yahoo.com/v8/finance/chart'
+const USER_AGENT = 'desk-hud (https://github.com/johnbaikie/desk-hud)'
+const REQUEST_TIMEOUT = 20*1000
 
 class StocksService extends Service {
 
@@ -14,7 +20,8 @@ class StocksService extends Service {
     this._loop1 = null
     this._loop2 = null
     this._quotes = null // {updated, bySymbol: {IBM: {name, price, dayOpen, ...}}}
-    this._daily = null  // {updated, bySymbol: {IBM: [{date, close}]}}
+    this._daily = null  // {updated, bySymbol: {IBM: [{date, close}]}}, newest first
+    this._fromYahoo = new Set() // symbols whose history came from Yahoo on the last refresh
   }
 
   // stockdata.symbol may be "IBM", "ORCL,IBM" or ["ORCL", "IBM"]
@@ -47,10 +54,12 @@ class StocksService extends Service {
 
     // after a restart, only refetch what is missing or stale
     const now = Date.now()
-    if(!this._quotes || now - this._quotes.updated > QUOTES_INTERVAL) {
+    // (Yahoo's answer carries the history too; StockData then fills in the rest)
+    const dailyStale = !this._daily || now - this._daily.updated > DAILY_INTERVAL
+    if(!this._quotes || now - this._quotes.updated > QUOTES_INTERVAL || dailyStale) {
       await this.updateQuotes()
     }
-    if(!this._daily || now - this._daily.updated > DAILY_INTERVAL) {
+    if(dailyStale) {
       setTimeout(async () => await this.updateDaily(), 1000)
     }
   }
@@ -87,47 +96,128 @@ class StocksService extends Service {
 
   async updateQuotes() {
     try {
-      const apiKey = this.config.getProp('stockdata.apiKey')
       const symbols = this._getSymbols()
-      const json = await this._request('quote', apiKey, symbols.join(','))
-      const bySymbol = {}
-      for(const q of json.data) {
-        if(q.ticker && Number.isFinite(q.price)) {
-          bySymbol[q.ticker.toUpperCase()] = {
-            name: q.name || '',
-            price: q.price,
-            dayOpen: q.day_open,
-            dayHigh: q.day_high,
-            dayLow: q.day_low,
-            prevClose: q.previous_close_price,
-            volume: q.volume,
-            lastTrade: q.last_trade_time ? new Date(q.last_trade_time + 'Z').getTime() : null,
-          }
+      const quotes = {}
+      const daily = {}
+      for(const symbol of symbols) {
+        try {
+          const y = await this._yahoo(symbol)
+          quotes[symbol] = y.quote
+          daily[symbol] = y.daily
+        } catch(err) {
+          this.logger.warn(`Yahoo ${symbol}: ${err.message || err}`)
         }
       }
-      if(!Object.keys(bySymbol).length) throw new Error('No stock prices returned')
-      this._quotes = {updated: Date.now(), bySymbol}
+      this._fromYahoo = new Set(Object.keys(daily))
+      const missing = symbols.filter(s => !quotes[s])
+      if(missing.length && this._stockDataKey()) {
+        try {
+          Object.assign(quotes, await this._stockDataQuotes(missing))
+        } catch(err) {
+          this.logger.warn(`StockData fallback failed: ${this._redact(err)}`)
+        }
+      }
+      if(!Object.keys(quotes).length) throw new Error('No stock prices returned')
+      // keep the last good quote of a symbol that failed this time
+      const old = (this._quotes && this._quotes.bySymbol) || {}
+      this._quotes = {updated: Date.now(), bySymbol: {...old, ...quotes}}
       await storage.setItem('stocks.v2.quotes', this._quotes)
+      if(Object.keys(daily).length) {
+        const oldDaily = (this._daily && this._daily.bySymbol) || {}
+        // Yahoo's history refreshes with every quote; StockData's on its own cycle
+        const updated = this._daily && symbols.some(s => !daily[s]) ? this._daily.updated : Date.now()
+        this._daily = {updated, bySymbol: {...oldDaily, ...daily}}
+        await storage.setItem('stocks.v2.daily', this._daily)
+      }
       this._emitUpdate()
     } catch(err) {
       this._handleError('quotes', err, this._quotes)
     }
   }
 
+  // daily history from StockData, for the symbols Yahoo didn't answer
   async updateDaily() {
+    const symbols = this._getSymbols().filter(s => !this._fromYahoo.has(s))
+    if(!symbols.length) return
+    const apiKey = this._stockDataKey()
+    if(!apiKey) return
     try {
-      const apiKey = this.config.getProp('stockdata.apiKey')
       const bySymbol = {}
       // the eod endpoint does not label rows by ticker, so ask one symbol at a time
-      for(const symbol of this._getSymbols()) {
+      for(const symbol of symbols) {
         const json = await this._request('eod', apiKey, symbol)
         bySymbol[symbol] = json.data.map(d => ({date: d.date, close: d.close}))
       }
-      this._daily = {updated: Date.now(), bySymbol}
+      const old = (this._daily && this._daily.bySymbol) || {}
+      this._daily = {updated: Date.now(), bySymbol: {...old, ...bySymbol}}
       await storage.setItem('stocks.v2.daily', this._daily)
       this._emitUpdate()
     } catch(err) {
       this._handleError('daily history', err, this._daily)
+    }
+  }
+
+  // one symbol from Yahoo: {quote, daily}
+  async _yahoo(symbol) {
+    const url = `${YAHOO}/${encodeURIComponent(symbol)}?range=6mo&interval=1d`
+    const response = await fetch(url, {headers: {'User-Agent': USER_AGENT, Accept: 'application/json'}, timeout: REQUEST_TIMEOUT})
+    let json = null
+    try { json = await response.json() } catch(err) { json = null }
+    const chart = json && json.chart
+    if(!response.ok || !chart || chart.error) {
+      throw new Error((chart && chart.error && chart.error.description) || `HTTP ${response.status}`)
+    }
+    const r = chart.result && chart.result[0]
+    const m = r && r.meta
+    if(!m || !Number.isFinite(m.regularMarketPrice) || String(m.symbol).toUpperCase() !== symbol) {
+      throw new Error('unexpected response')
+    }
+    const q = (r.indicators && r.indicators.quote && r.indicators.quote[0]) || {}
+    const bars = (r.timestamp || [])
+      .map((t, i) => ({date: new Date(t*1000).toISOString(), close: q.close && q.close[i], open: q.open && q.open[i]}))
+      .filter(b => Number.isFinite(b.close))
+    const last = bars[bars.length - 1]
+    const before = bars[bars.length - 2]
+    return {
+      quote: {
+        name: m.longName || m.shortName || '',
+        price: m.regularMarketPrice,
+        dayOpen: last && Number.isFinite(last.open) ? last.open : null,
+        dayHigh: m.regularMarketDayHigh,
+        dayLow: m.regularMarketDayLow,
+        prevClose: before ? before.close : m.chartPreviousClose,
+        volume: m.regularMarketVolume,
+        lastTrade: Number.isFinite(m.regularMarketTime) ? m.regularMarketTime*1000 : null,
+      },
+      daily: bars.map(b => ({date: b.date, close: b.close})).reverse(),
+    }
+  }
+
+  async _stockDataQuotes(symbols) {
+    const json = await this._request('quote', this._stockDataKey(), symbols.join(','))
+    const bySymbol = {}
+    for(const q of json.data) {
+      if(q.ticker && Number.isFinite(q.price)) {
+        bySymbol[q.ticker.toUpperCase()] = {
+          name: q.name || '',
+          price: q.price,
+          dayOpen: q.day_open,
+          dayHigh: q.day_high,
+          dayLow: q.day_low,
+          prevClose: q.previous_close_price,
+          volume: q.volume,
+          lastTrade: q.last_trade_time ? new Date(q.last_trade_time + 'Z').getTime() : null,
+        }
+      }
+    }
+    return bySymbol
+  }
+
+  _stockDataKey() {
+    try {
+      return this.config.getProp('stockdata.apiKey')
+    } catch(err) {
+      return null
     }
   }
 
@@ -146,12 +236,8 @@ class StocksService extends Service {
   // error messages can contain the request URL, which includes the API key
   _redact(err) {
     let message = String(err && err.message || err)
-    try {
-      const apiKey = this.config.getProp('stockdata.apiKey')
-      message = message.split(apiKey).join('***')
-    } catch(e) {
-      // no key configured; nothing to hide
-    }
+    const apiKey = this._stockDataKey()
+    if(apiKey) message = message.split(apiKey).join('***')
     return message
   }
 

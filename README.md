@@ -64,7 +64,7 @@ The code for a **PERSONAL** calendar tab (Google Calendar) and a **Tasks** widge
 
 ![Stocks](doc/img/preview_stocks.png)
 
-- Price and day change, with open, previous close, high, low, volume and 6-month range, from [StockData](https://www.stockdata.org)
+- Price and day change, with open, previous close, high, low, volume and 6-month range, from Yahoo Finance (with [StockData](https://www.stockdata.org) as a fallback)
 - Several symbols: swipe up or down to switch
 
 ## Network
