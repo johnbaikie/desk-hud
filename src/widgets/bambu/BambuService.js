@@ -221,7 +221,15 @@ class BambuService extends Service {
   _ams(r) {
     const ams = r.ams && typeof r.ams === 'object' ? r.ams : {}
     const units = Array.isArray(ams.ams) ? ams.ams : []
+    // the slot feeding the nozzle. H2 printers give it per extruder as
+    // device.extruder.info[].snow = ams id << 8 | tray (0xFFFF when unloaded);
+    // their tray_now is only the tray within a unit. Older models' tray_now is
+    // ams id*4 + tray (HT units: the unit id; 254/255: the external spool).
+    const loaded = this._loadedSlots(r)
     const trayNow = num(ams.tray_now)
+    const isActive = (unitId, trayId) => loaded
+      ? loaded.some(s => s.unit === unitId && (unitId >= 128 || s.tray === trayId))
+      : trayNow === (unitId >= 128 ? unitId : unitId*4 + trayId)
     const slots = []
     units.forEach((unit, u) => {
       if(!unit || !Array.isArray(unit.tray)) return
@@ -230,7 +238,6 @@ class BambuService extends Service {
         if(!t) return
         const trayId = num(t.id) !== null ? num(t.id) : i
         // AMS HT units have ids from 128 and a single tray
-        const globalId = unitId >= 128 ? unitId : unitId*4 + trayId
         const color = typeof t.tray_color === 'string' && /^[0-9a-f]{6}/i.test(t.tray_color)
           ? parseInt(t.tray_color.slice(0, 6), 16) : null
         slots.push({
@@ -241,7 +248,7 @@ class BambuService extends Service {
           color,
           empty: !t.tray_type,
           remain: num(t.remain) !== null && num(t.remain) >= 0 ? num(t.remain) : null,
-          active: trayNow === globalId,
+          active: isActive(unitId, trayId),
         })
       })
     })
@@ -252,13 +259,38 @@ class BambuService extends Service {
       external.push({
         unit: 'EXT', slot: vt.length > 1 ? i+1 : null, type: t.tray_type, name: t.tray_sub_brands || '',
         color: typeof t.tray_color === 'string' && /^[0-9a-f]{6}/i.test(t.tray_color) ? parseInt(t.tray_color.slice(0, 6), 16) : null,
-        empty: false, remain: null, active: trayNow === 254 || num(t.id) === trayNow,
+        empty: false, remain: null,
+        active: loaded
+          ? loaded.some(s => s.unit >= 254 && (vt.length === 1 || s.unit === num(t.id)))
+          : trayNow === 254 || num(t.id) === trayNow,
       })
     })
     return {
       slots: slots.concat(external),
       humidity: units.map(u => num(u && u.humidity_raw) !== null ? `${num(u.humidity_raw)}%` : null).filter(Boolean),
     }
+  }
+
+  // [{unit, tray}] loaded in the extruder(s) of an H2 printer, or null when
+  // the printer doesn't report it (then tray_now applies). With two
+  // extruders, the one in use (bits 4-7 of device.extruder.state) if it has
+  // a slot, else every loaded one.
+  _loadedSlots(r) {
+    const ex = r.device && r.device.extruder
+    const info = ex && Array.isArray(ex.info) ? ex.info.filter(i => i && num(i.snow) !== null) : []
+    if(!info.length) return null
+    const toSlot = (i) => {
+      const snow = num(i.snow)
+      const unit = snow >> 8, tray = snow & 0xff
+      return snow === 0xffff || (unit < 128 && tray > 3) ? null : { extruder: num(i.id), unit, tray }
+    }
+    const slots = info.map(toSlot).filter(Boolean)
+    if(slots.length > 1 && num(ex.state) !== null) {
+      const current = (num(ex.state) >> 4) & 0xf
+      const inUse = slots.filter(s => s.extruder === current)
+      if(inUse.length) return inUse
+    }
+    return slots
   }
 
   _summary(p) {
